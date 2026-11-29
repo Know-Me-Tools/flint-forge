@@ -18,7 +18,7 @@ use fdb_query::embed::{
     parse_embed_select, render_inner_guards, render_projection, resolve_embeds,
     route_embedded_param,
 };
-use fdb_query::QueryParam;
+use fdb_query::{Order, QueryParam};
 
 use crate::compilers::embed_schema::embed_schema_from_model;
 use crate::compilers::filters::{cast_hints_for, parse_filter_tree, render_where_with_hints};
@@ -64,6 +64,10 @@ pub(super) async fn handle_list(
         Err(msg) => return bad_request(&msg),
     };
 
+    let order = match top_level_order(&state, &schema, &table, inner.order.as_deref()) {
+        Ok(order) => order,
+        Err(message) => return bad_request(&message),
+    };
     let (offset, limit) = parse_range(&headers);
     // LIMIT/OFFSET placeholders follow every bound param already threaded.
     // No explicit cast: Postgres infers `int8` for a bare `LIMIT $n OFFSET
@@ -80,7 +84,7 @@ pub(super) async fn handle_list(
         "SELECT COALESCE(json_agg(t), '[]'::json) AS rows, \
                 (SELECT count(*) FROM {schema}.{table}) AS total \
          FROM ({inner_sql} \
-               ORDER BY 1 LIMIT ${limit_idx} OFFSET ${offset_idx}) t",
+               {order} LIMIT ${limit_idx} OFFSET ${offset_idx}) t",
         inner_sql = inner.sql,
     );
 
@@ -100,11 +104,38 @@ pub(super) async fn handle_list(
     }
 }
 
+fn top_level_order(
+    state: &RestState,
+    schema: &str,
+    table: &str,
+    order: Option<&str>,
+) -> Result<String, String> {
+    let Some(raw) = order else {
+        return Ok("ORDER BY 1".into());
+    };
+    let table = state
+        .model
+        .tables
+        .iter()
+        .find(|item| item.schema == schema && item.name == table)
+        .ok_or("order requires a reflected table")?;
+    for term in raw.split(',') {
+        let column = term.trim().split('.').next().unwrap_or_default();
+        if !table.columns.iter().any(|field| field.name == column) {
+            return Err("order must name known columns on the requested table".into());
+        }
+    }
+    Order::parse(raw)
+        .map(|order| order.to_sql())
+        .map_err(|error| error.to_string())
+}
+
 /// The inner `SELECT … FROM … WHERE …` (before the json_agg wrapper / ORDER / LIMIT),
 /// with all bound params threaded in `$1..$n` textual order.
 pub(super) struct InnerQuery {
     pub(super) sql: String,
     pub(super) binds: Vec<QueryParam>,
+    order: Option<String>,
 }
 
 /// Build the inner list query, honoring PostgREST resource embedding.
@@ -127,16 +158,16 @@ pub(super) fn build_inner_query(
         Some(raw) => parse_embed_select(raw).map_err(|e| e.to_string())?,
         None => parse_embed_select("").map_err(|e| e.to_string())?,
     };
+    let mut order = None;
     for (key, value) in params {
         if key == "select" {
             continue;
         }
-        // Routed embed params are consumed here; the rest remain top-level filters.
-        // Errors already propagate via `?`; the returned `bool` ("was this param
-        // embed-routed?") is discarded because `parse_filter_tree_excluding_embeds`
-        // below independently re-derives the same routing decision from the key's
-        // dotted prefix, so the caller doesn't need it for correctness.
-        let _ = route_embedded_param(&mut embed_select, key, value).map_err(|e| e.to_string())?;
+        let routed =
+            route_embedded_param(&mut embed_select, key, value).map_err(|e| e.to_string())?;
+        if key == "order" && !routed {
+            order = Some(value.clone());
+        }
     }
 
     // Top-level filters: every non-reserved, non-embed-routed param.
@@ -150,6 +181,7 @@ pub(super) fn build_inner_query(
         return Ok(InnerQuery {
             sql,
             binds: where_clause.binds,
+            order,
         });
     }
 
@@ -202,7 +234,7 @@ pub(super) fn build_inner_query(
     let mut binds = proj_params;
     binds.extend(where_clause.binds);
     binds.extend(guard_params);
-    Ok(InnerQuery { sql, binds })
+    Ok(InnerQuery { sql, binds, order })
 }
 
 /// Build the top-level filter tree from params, skipping reserved keys and any

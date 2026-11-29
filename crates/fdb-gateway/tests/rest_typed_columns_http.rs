@@ -122,7 +122,20 @@ async fn send(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    send_with_range(router, method, uri, body, None).await
+}
+
+async fn send_with_range(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    range: Option<&str>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(range) = range {
+        builder = builder.header("Range", range);
+    }
     if body.is_some() {
         builder = builder.header("content-type", "application/json");
     }
@@ -225,6 +238,7 @@ async fn typed_columns_round_trip_over_http() {
     assert_typed_inserts(&router, &base).await;
     assert_typed_filters(&router, &base).await;
     assert_typed_patch(&router, &base, &setup).await;
+    assert_ordered_ranges(&router, &base).await;
     assert_typed_delete(&router, &base, &setup).await;
 
     setup
@@ -366,6 +380,34 @@ async fn assert_typed_patch(router: &axum::Router, base: &str, setup: &deadpool_
     assert_eq!(qty, 7);
     assert!(!active);
     assert_eq!(price, "25.50");
+}
+
+/// Both rows have active=false after PATCH. The descending quantity tie-breaker
+/// reverses the UUID order and must choose which row lands on each page.
+async fn assert_ordered_ranges(router: &axum::Router, base: &str) {
+    let uri = format!("{base}?order=active.asc,qty.desc");
+    let (status, body) = send(router, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().expect("ordered list");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], ROW_B);
+    assert_eq!(rows[1]["id"], ROW_A);
+
+    for (range, id) in [("rows=0-0", ROW_B), ("rows=1-1", ROW_A)] {
+        let (status, body) = send_with_range(router, "GET", &uri, None, Some(range)).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = body.as_array().expect("page");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0]["id"], id);
+    }
+
+    let (status, body) = send(router, "GET", base, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["id"], ROW_A);
+    for sort in ["unknown.asc", "qty.sideways", "qty.asc,"] {
+        let (status, _) = send(router, "GET", &format!("{base}?order={sort}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sort}");
+    }
 }
 
 /// DELETE filtering on a `uuid` primary key, verified by an independent count.
