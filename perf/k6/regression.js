@@ -26,7 +26,8 @@ import http from 'k6/http';
 import { check, group } from 'k6';
 
 const BASE  = __ENV.BASE_URL || 'http://localhost:8080';
-const TOKEN = __ENV.TOKEN    || '';
+const TOKEN = __ENV.TOKEN;
+if (!TOKEN) throw new Error('TOKEN is required for the authenticated Forge regression checks');
 
 // ── Baseline metadata ─────────────────────────────────────────────────────────
 // BASELINE_DATE: date when thresholds were last measured against a live stack.
@@ -45,12 +46,20 @@ const BASELINE_SOURCE = 'local Docker Compose stack (Colima) — re-measure on s
 
 // ── Test configuration ────────────────────────────────────────────────────────
 export const options = {
-  // Ramp up quickly, hold, then ramp down — gives a meaningful steady-state sample.
-  stages: [
-    { duration: '10s', target: 10 },   // ramp to 10 VUs
-    { duration: '30s', target: 10 },   // hold at 10 VUs (steady-state)
-    { duration:  '5s', target:  0 },   // ramp down
-  ],
+  // The two catalog requests share the gateway's 100 req/s per-IP
+  // limiter. At 30 iterations/s they offer 60 req/s from this runner.
+  scenarios: {
+    regression: {
+      executor: 'ramping-arrival-rate',
+      timeUnit: '1s',
+      preAllocatedVUs: 10,
+      stages: [
+        { duration: '10s', target: 30 },
+        { duration: '30s', target: 30 },
+        { duration: '5s', target: 0 },
+      ],
+    },
+  },
 
   // ── Per-endpoint P99 thresholds ────────────────────────────────────────────
   // Tags are applied inside the default function; k6 filters thresholds by tag.
@@ -70,6 +79,8 @@ export const options = {
 
     // Overall check success rate — no more than 1% of checks should fail.
     checks: ['rate>0.99'],
+    // Missing scheduled work cannot satisfy the performance gate.
+    dropped_iterations: ['count==0'],
   },
 };
 
@@ -80,36 +91,40 @@ const authHeaders = {
   },
 };
 
-// ── Default function — executed by every VU on every iteration ───────────────
+// Report at most one failed status per endpoint per VU. Bodies and tokens
+// stay out of the CI log.
+const reportedFailures = new Set();
+function checkStatus(res, endpoint) {
+  if (!check(res, { [`${endpoint} status 200`]: (r) => r.status === 200 }) &&
+      !reportedFailures.has(endpoint)) {
+    reportedFailures.add(endpoint);
+    console.warn(`${endpoint} returned HTTP ${res.status}`);
+  }
+}
+
 export default function () {
   group('GET /healthz', () => {
     const res = http.get(`${BASE}/healthz`, {
       tags: { endpoint: 'healthz' },
     });
-    check(res, { '/healthz status 200': (r) => r.status === 200 });
+    checkStatus(res, '/healthz');
   });
 
-  if (TOKEN) {
-    group('GET /a2ui/v1/components', () => {
-      const res = http.get(`${BASE}/a2ui/v1/components`, {
-        ...authHeaders,
-        tags: { endpoint: 'components' },
-      });
-      check(res, {
-        '/a2ui/v1/components status 200': (r) => r.status === 200,
-      });
+  group('GET /a2ui/v1/components', () => {
+    const res = http.get(`${BASE}/a2ui/v1/components`, {
+      ...authHeaders,
+      tags: { endpoint: 'components' },
     });
+    checkStatus(res, '/a2ui/v1/components');
+  });
 
-    group('GET /mcp/v1/tools', () => {
-      const res = http.get(`${BASE}/mcp/v1/tools`, {
-        ...authHeaders,
-        tags: { endpoint: 'mcp_tools' },
-      });
-      check(res, {
-        '/mcp/v1/tools status 200': (r) => r.status === 200,
-      });
+  group('GET /mcp/v1/tools', () => {
+    const res = http.get(`${BASE}/mcp/v1/tools`, {
+      ...authHeaders,
+      tags: { endpoint: 'mcp_tools' },
     });
-  }
+    checkStatus(res, '/mcp/v1/tools');
+  });
 }
 
 // ── Summary handler — log threshold results ──────────────────────────────────
@@ -120,7 +135,7 @@ export function handleSummary(data) {
     '─── Regression Gate Summary ──────────────────────────────────────',
   ];
   for (const [name, metric] of Object.entries(thresholds)) {
-    if (!name.startsWith('http_req_duration') && name !== 'checks') continue;
+    if (!name.startsWith('http_req_duration') && !['checks', 'dropped_iterations'].includes(name)) continue;
     const passed = metric.thresholds
       ? Object.values(metric.thresholds).every((t) => !t.ok === false)
       : true;

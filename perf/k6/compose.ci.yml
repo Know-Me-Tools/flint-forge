@@ -1,0 +1,8 @@
+# The hosted k6 job serves an ephemeral public signing key on its Docker host.
+services:
+  fdb-gateway:
+    environment:
+      FLINT_GATE_MODE: production
+      FLINT_GATE_ISSUER: ${FORGE_K6_ISSUER:?missing k6 fixture issuer}
+      FLINT_GATE_AUDIENCE: ${FORGE_K6_AUDIENCE:?missing k6 fixture audience}
+      FLINT_GATE_JWKS_URL: http://host.docker.internal:${FORGE_K6_JWKS_PORT:?missing k6 fixture port}/jwks.json

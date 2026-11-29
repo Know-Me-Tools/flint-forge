@@ -134,6 +134,10 @@ jobs:
       contents: write
     env:
       FORGE_POSTGRES_VOLUME_TARGET: /var/lib/postgresql
+      COMPOSE_FILE: docker-compose.yml:perf/k6/compose.ci.yml
+      FORGE_K6_ISSUER: http://forge-k6-ci.invalid
+      FORGE_K6_AUDIENCE: forge-k6-ci
+      FORGE_K6_JWKS_PORT: "18765"
     steps:
       - uses: actions/checkout@v4
 
@@ -148,7 +152,7 @@ jobs:
           sudo apt-get install -y k6
 
       - name: Start the stack (docker-compose.yml — the only 'staging' that exists)
-        run: docker compose -f docker-compose.yml up -d --build
+        run: docker compose up -d --build
 
       - name: Wait for stack healthy
         run: |
@@ -159,19 +163,11 @@ jobs:
             echo "Waiting ($i/60)..."; sleep 3
           done
           echo "Timed out waiting for stack" >&2
-          docker compose -f docker-compose.yml logs --tail 200
+          docker compose logs --tail 200
           exit 1
 
-      - name: Mint smoke token
-        run: |
-          chmod +x scripts/mint_smoke_token.sh
-          echo "SMOKE_TOKEN=$(JWT_SECRET=change-me-in-production ./scripts/mint_smoke_token.sh)" >> "$GITHUB_ENV"
-
       - name: Run regression suite
-        env:
-          BASE_URL: http://localhost:8080
-          TOKEN: ${{ env.SMOKE_TOKEN }}
-        run: k6 run perf/k6/regression.js
+        run: python3 perf/k6/run_ci.py
 
       - name: Record results
         id: record
@@ -211,11 +207,11 @@ jobs:
 
       - name: Capture database startup logs
         if: failure()
-        run: docker compose -f docker-compose.yml logs --no-color --tail 100 db
+        run: docker compose logs --no-color --tail 100 db
 
       - name: Stop the stack
         if: always()
-        run: docker compose -f docker-compose.yml down -v
+        run: docker compose down -v
 
       - name: Commit updated baseline
         if: github.ref == 'refs/heads/main'
