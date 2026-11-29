@@ -132,6 +132,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     permissions:
       contents: write
+    env:
+      FORGE_POSTGRES_VOLUME_TARGET: /var/lib/postgresql
     steps:
       - uses: actions/checkout@v4
 
@@ -207,11 +209,16 @@ jobs:
           print(f"Updated thresholds from {results_file}: {summary}")
           PYEOF
 
+      - name: Capture database startup logs
+        if: failure()
+        run: docker compose -f docker-compose.yml logs --no-color --tail 100 db
+
       - name: Stop the stack
         if: always()
         run: docker compose -f docker-compose.yml down -v
 
       - name: Commit updated baseline
+        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
