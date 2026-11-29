@@ -8,7 +8,8 @@ services:
       POSTGRES_PASSWORD: flint
       POSTGRES_DB: flint
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # The disposable k6 job selects the PG18 mount without relocating dev data.
+      - "postgres_data:${FORGE_POSTGRES_VOLUME_TARGET:-/var/lib/postgresql/data}"
     ports:
       - "5432:5432"
     healthcheck:
